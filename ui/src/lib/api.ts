@@ -1897,6 +1897,9 @@ export interface LinkState {
 export const linkState = () => invoke<LinkState>('link_state');
 export const linkStartPairing = () => invoke<void>('link_start_pairing');
 export const linkCancelPairing = () => invoke<void>('link_cancel_pairing');
+/** Join a group: redeem another device's pairing code. Rejects with a message key. */
+export const linkJoinGroup = (server: string, code: string) =>
+	invoke<void>('link_join_group', { server, code });
 export const linkUnlink = (deviceId: string) => invoke<void>('link_unlink', { deviceId });
 export const linkForget = () => invoke<void>('link_forget');
 export const linkContinueHere = () => invoke<void>('link_continue_here');

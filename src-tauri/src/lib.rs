@@ -1743,6 +1743,7 @@ pub fn run() {
             commands::link_state,
             commands::link_start_pairing,
             commands::link_cancel_pairing,
+            commands::link_join_group,
             commands::link_unlink,
             commands::link_forget,
             commands::link_set_sharing,

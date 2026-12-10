@@ -400,6 +400,42 @@ impl LinkSession {
         }
     }
 
+    /// "Join a group": trade a pairing code from another device for its link's secret (the claim
+    /// a phone makes), then join that link as one more of its devices. `server` is the invite's
+    /// (`CODE@host`), or empty for the Listen Together server set here. A link this desktop already
+    /// has is left for the new one, but only once the code turned out good.
+    /// Errors are `settings.devices.join_*` message keys.
+    pub async fn join_group(self: &Arc<Self>, server: String, code: String) -> Result<(), String> {
+        let code: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if code.is_empty() {
+            return Err("settings.devices.join_invalid".into());
+        }
+        let server = if server.trim().is_empty() {
+            stored_url(self.db.get_setting("lt_server_url").unwrap_or_default())
+        } else {
+            server.trim().to_string()
+        };
+        let server = if server == DEFAULT_SERVER { String::new() } else { server };
+        let url = if server.is_empty() { DEFAULT_SERVER } else { server.as_str() };
+        let secret = claim(url, &code).await?;
+
+        let had_link = self.linked();
+        if had_link {
+            self.forget();
+        }
+        let config = LinkConfig { secret, server, device_id: new_device_id() };
+        self.db.set_setting(SETTING, &serde_json::to_string(&config).unwrap_or_default());
+        {
+            let mut inner = self.lock();
+            inner.config = Some(config);
+            inner.error = None;
+            inner.failed = None;
+        }
+        self.connect();
+        self.emit_state();
+        Ok(())
+    }
+
     /// Unlink another device. Unlinking the last one leaves the room and deletes the link.
     pub fn unlink(&self, device_id: &str) {
         let nobody = {
@@ -791,7 +827,7 @@ impl LinkSession {
                     }
                 }
                 ServerMessage::Pong => return false,
-                // Listen Together only, or a reply to a claim this desktop never makes.
+                // Listen Together only, or a claim's reply (`join_group` claims on a socket of its own).
                 ServerMessage::RoomCreated { .. }
                 | ServerMessage::JoinRequest { .. }
                 | ServerMessage::JoinApproved { .. }
@@ -881,6 +917,57 @@ fn keep_linkable(p: &mut Playback) {
     }
 }
 
+/// One `pair_claim` on a socket of its own, outside any room: the link's secret, or a
+/// `settings.devices.join_*` message key. Like the phone, one code per connection.
+async fn claim(url: &str, code: &str) -> Result<String, String> {
+    let ws = tokio::time::timeout(PAIR_DEADLINE, connect_ws(url))
+        .await
+        .map_err(|_| "settings.devices.join_unreachable".to_string())?
+        .map_err(|e| {
+            tracing::warn!(error = %e, "device link: claim connect failed");
+            "settings.devices.join_unreachable".to_string()
+        })?;
+    let (mut sink, mut read) = ws.split();
+    let msg = ClientMessage::PairClaim { code: code.to_string() };
+    sink.send(Message::Text(msg.to_json()))
+        .await
+        .map_err(|_| "settings.devices.join_unreachable".to_string())?;
+    let answer = tokio::time::timeout(REPLY_TIMEOUT, async {
+        while let Some(next) = read.next().await {
+            let Ok(Message::Text(t)) = next else {
+                if next.is_err() {
+                    break;
+                }
+                continue;
+            };
+            if let Some(r) = serde_json::from_str::<ServerMessage>(&t).ok().and_then(claim_reply) {
+                return Some(r);
+            }
+        }
+        None
+    })
+    .await;
+    let _ = sink.send(Message::Close(None)).await;
+    match answer {
+        Ok(Some(r)) => r,
+        // Connected, then nothing: a server of the user's own that predates linking.
+        Ok(None) | Err(_) => Err("settings.devices.join_unsupported".into()),
+    }
+}
+
+/// What a server message says about a claim: `None` for anything else (a pong, say).
+fn claim_reply(sm: ServerMessage) -> Option<Result<String, String>> {
+    match sm {
+        ServerMessage::Paired { secret } if !secret.is_empty() => Some(Ok(secret)),
+        ServerMessage::Error { code, .. } => Some(Err(match code.as_str() {
+            "pair_code_invalid" => "settings.devices.join_invalid".into(),
+            "room_full" => "settings.devices.join_full".into(),
+            _ => "settings.devices.join_failed".into(),
+        })),
+        _ => None,
+    }
+}
+
 /// A random version-4 UUID, made once per link.
 fn new_device_id() -> String {
     let mut b: [u8; 16] = rand::random();
@@ -964,6 +1051,21 @@ mod tests {
         v.volume = 0.4;
         apply_playback(&mut room, &v, 0);
         assert_eq!(room.volume, 0.4);
+    }
+
+    #[test]
+    fn claim_replies() {
+        let paired = ServerMessage::Paired { secret: "s3cret".into() };
+        assert_eq!(claim_reply(paired), Some(Ok("s3cret".into())));
+        let err = |code: &str| ServerMessage::Error { code: code.into(), message: "m".into() };
+        assert_eq!(
+            claim_reply(err("pair_code_invalid")),
+            Some(Err("settings.devices.join_invalid".into()))
+        );
+        assert_eq!(claim_reply(err("room_full")), Some(Err("settings.devices.join_full".into())));
+        assert_eq!(claim_reply(err("boom")), Some(Err("settings.devices.join_failed".into())));
+        assert_eq!(claim_reply(ServerMessage::Pong), None);
+        assert_eq!(claim_reply(ServerMessage::Paired { secret: String::new() }), None);
     }
 
     #[test]

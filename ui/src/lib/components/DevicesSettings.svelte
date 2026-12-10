@@ -11,15 +11,16 @@
 		SmartPhone01Icon
 	} from '@hugeicons/core-free-icons';
 	import { Button } from '$lib/components/ui/button';
+	import { Input } from '$lib/components/ui/input';
 	import { Switch } from '$lib/components/ui/switch';
 	import * as AlertDialog from '$lib/components/ui/alert-dialog';
 	import * as Popover from '$lib/components/ui/popover';
 	import * as api from '$lib/api';
 	import { link } from '$lib/link.svelte';
 	import { playback, toast } from '$lib/player.svelte';
-	import { makeInvite } from '$lib/invite';
+	import { makeInvite, parseInvite } from '$lib/invite';
 	import { thumb } from '$lib/thumb';
-	import { t } from '$lib/i18n.svelte';
+	import { t, type TranslationKey } from '$lib/i18n.svelte';
 	import type { LinkDevice } from '$lib/api';
 
 	const GROUP = 'mb-7 last:mb-1';
@@ -36,6 +37,11 @@
 	let unlinking = $state<LinkDevice | null>(null);
 	let confirmOpen = $state(false);
 	let menuFor = $state<string | null>(null);
+	/// "Join a group": the form is open, what was typed, a claim is out, and why the last one failed.
+	let joining = $state(false);
+	let joinText = $state('');
+	let joinBusy = $state(false);
+	let joinError = $state<string | null>(null);
 
 	/// Why the last pairing attempt stopped (src-tauri/src/devicelink.rs `failed`), as a message key.
 	const failed = $derived(
@@ -89,6 +95,32 @@
 		requested = false;
 		run(api.linkCancelPairing());
 	}
+	function openJoin() {
+		joining = true;
+		joinText = '';
+		joinError = null;
+	}
+	/// Redeem a code from another device (`CODE` or `CODE@host`) and become one of its group.
+	async function joinGroup(e?: Event) {
+		e?.preventDefault();
+		const parsed = parseInvite(joinText);
+		if (!parsed?.code) {
+			joinError = t('settings.devices.join_invalid');
+			return;
+		}
+		joinBusy = true;
+		joinError = null;
+		try {
+			await api.linkJoinGroup(parsed.server, parsed.code);
+			joining = false;
+			joinText = '';
+		} catch (err) {
+			const key = String(err);
+			joinError = key.startsWith('settings.devices.join_') ? t(key as TranslationKey) : key;
+		} finally {
+			joinBusy = false;
+		}
+	}
 	function askUnlink(d: LinkDevice) {
 		menuFor = null;
 		unlinking = d;
@@ -116,6 +148,40 @@
 	>
 		<HugeiconsIcon {icon} class="size-5" />
 	</span>
+{/snippet}
+
+{#snippet joinForm()}
+	<form class="{CARD} px-6 py-5" onsubmit={joinGroup}>
+		<h4 class="text-sm font-semibold">{t('settings.devices.join_title')}</h4>
+		<p class="mt-1 max-w-md text-sm text-muted-foreground">{t('settings.devices.join_hint')}</p>
+		{#if link.devices.length > 0}
+			<p class="mt-2 max-w-md text-xs font-medium text-foreground">
+				{t('settings.devices.join_leaves')}
+			</p>
+		{/if}
+		<div class="mt-4 flex max-w-md items-center gap-2">
+			<Input
+				bind:value={joinText}
+				placeholder={t('settings.devices.join_placeholder')}
+				autocomplete="off"
+				spellcheck={false}
+				class="font-mono uppercase"
+				aria-label={t('settings.devices.join_placeholder')}
+				disabled={joinBusy}
+			/>
+			<Button type="submit" disabled={joinBusy || !joinText.trim()}>
+				{joinBusy ? t('settings.devices.connecting') : t('settings.devices.join')}
+			</Button>
+		</div>
+		{#if joinError}
+			<p class="mt-2 text-sm text-destructive" aria-live="polite">{joinError}</p>
+		{/if}
+		<div class="mt-4">
+			<Button variant="ghost" onclick={() => (joining = false)} disabled={joinBusy}>
+				{t('common.cancel')}
+			</Button>
+		</div>
+	</form>
 {/snippet}
 
 {#snippet nowPlaying(cover: string | null | undefined, title: string, artist: string, line: string)}
@@ -153,7 +219,9 @@
 		</div>
 	</header>
 
-	{#if showCode}
+	{#if joining && !showCode}
+		<section class={GROUP}>{@render joinForm()}</section>
+	{:else if showCode}
 		<section class={GROUP}>
 			<div class="{CARD} px-6 py-5">
 				<h4 class="text-sm font-semibold">{t('settings.devices.link_phone')}</h4>
@@ -163,7 +231,10 @@
 							class="flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/15 text-xs font-semibold text-primary"
 							>1</span
 						>
-						<p class="pt-0.5 text-sm">{t('settings.devices.step_open')}</p>
+						<div class="min-w-0">
+								<p class="pt-0.5 text-sm">{t('settings.devices.step_open')}</p>
+								<p class="text-xs text-muted-foreground">{t('settings.devices.step_open_pc')}</p>
+							</div>
 					</li>
 					<li class="flex gap-3">
 						<span
@@ -276,7 +347,7 @@
 							</div>
 							{#if d.online && !(link.remote && isPlayer(d))}
 								<Button size="sm" variant="secondary" onclick={() => run(api.linkPlayOn(d.id))}>
-									{t('settings.devices.play_on_phone')}
+									{t('settings.devices.play_there')}
 								</Button>
 							{/if}
 							<Popover.Root open={menuFor === d.id} onOpenChange={(o) => (menuFor = o ? d.id : null)}>
@@ -329,7 +400,10 @@
 				<p class="mt-3 px-1 text-xs text-muted-foreground">{t('settings.devices.connecting')}</p>
 			{/if}
 		</section>
-		<Button variant="outline" onclick={startPairing}>+ {t('settings.devices.link_another')}</Button>
+		<div class="flex flex-wrap gap-2">
+			<Button variant="outline" onclick={startPairing}>+ {t('settings.devices.link_another')}</Button>
+			<Button variant="ghost" onclick={openJoin}>{t('settings.devices.join_other')}</Button>
+		</div>
 	{:else}
 		<section class={GROUP}>
 			<div class="{CARD} flex flex-col items-start gap-4 px-6 py-5">
@@ -339,11 +413,14 @@
 				{:else if link.error}
 					<p class="text-sm text-destructive">{link.error}</p>
 				{/if}
-				<Button onclick={startPairing}>
-					{failed
-						? t('settings.devices.try_again')
-						: t('settings.devices.link_phone')}
-				</Button>
+				<div class="flex flex-wrap gap-2">
+					<Button onclick={startPairing}>
+						{failed
+							? t('settings.devices.try_again')
+							: t('settings.devices.link_phone')}
+					</Button>
+					<Button variant="outline" onclick={openJoin}>{t('settings.devices.join_title')}</Button>
+				</div>
 			</div>
 		</section>
 	{/if}

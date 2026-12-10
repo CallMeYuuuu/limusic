@@ -2918,6 +2918,13 @@ pub async fn link_start_pairing(state: St<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// "Join a group": redeem another device's pairing code (`CODE` or `CODE@host`, parsed by the UI)
+/// and become one more device of its link. Errors are message keys.
+#[tauri::command]
+pub async fn link_join_group(state: St<'_>, server: String, code: String) -> Result<(), String> {
+    state.link.join_group(server, code).await
+}
+
 #[tauri::command]
 pub async fn link_cancel_pairing(state: St<'_>) -> Result<(), String> {
     state.link.cancel_pairing();
