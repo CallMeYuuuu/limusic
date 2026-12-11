@@ -1,9 +1,16 @@
 name: Fork builds
 
-# Unsigned Windows and Linux installers for this fork, as workflow artifacts (Actions ▸ run ▸
-# Artifacts). Same build steps as windows-release.yml / linux-release.yml, minus signing and the
-# release upload. The updater is pointed at this fork's own releases, so an upstream update can't
-# replace a fork build with one that lacks the fork's changes.
+# Windows and Linux installers for this fork, signed with the fork's own updater key, published as
+# a GitHub release with a latest.json, which is what the app's auto-update reads. Same build steps
+# as windows-release.yml / linux-release.yml. Also kept as workflow artifacts.
+#
+# Version: upstream's from tauri.conf.json plus `fork.<run number>` (1.6.0-rc.3 -> 1.6.0-rc.3.fork.7,
+# 1.6.0 -> 1.6.0-fork.8), so every build is a new version. The fork's updater takes any version
+# that differs from its own (updater.svelte.ts), so ordering across upstream's RC -> release step
+# doesn't matter.
+#
+# Releases only from feat/join-group (the fork's default branch). Needs the repo secret
+# TAURI_SIGNING_PRIVATE_KEY, whose public half is UPDATER_PUBKEY below.
 on:
   push:
     branches: ['feat/**']
@@ -20,7 +27,10 @@ env:
   MPV_DEV_URL: https://github.com/SimoHypers/limusic/releases/download/deps/libmpv-2-x86_64-20260610-git-304426c.7z
   MPV_DEV_SHA256: af708edcdf6ed12ac7b2bb31b4cbeba0bf7d4eef345a715ef5de782c0ddd6671
   MPV_DIR: ${{ github.workspace }}\.libmpv
-  TAURI_CONF: '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false},"plugins":{"updater":{"endpoints":["https://github.com/${{ github.repository }}/releases/latest/download/latest.json"]}}}'
+  UPDATER_PUBKEY: dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYxM0Y5NDA5MjQ3OUI3RTYKUldUbXQza2tDWlEvWVF5NmxsYURwcEdEMTFSSTFRY2FlRGp5dUdXTkI4UzdPVENsYzhBWkUxYlEK
+  UPDATER_URL: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+  TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
 
 jobs:
   windows:
@@ -171,7 +181,22 @@ jobs:
       # recreate it from repo secrets so Windows builds scrobble too. Missing secrets are a warning,
       # not a failure: the app is fully functional without Last.fm.
 
-      - name: Build the installers (unsigned)
+      - name: Fork version and Tauri config
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || { echo "::error::secret TAURI_SIGNING_PRIVATE_KEY is not set"; exit 1; }
+          UP="$(jq -r .version src-tauri/tauri.conf.json)"
+          case "$UP" in *-*) V="$UP.fork.$GITHUB_RUN_NUMBER" ;; *) V="$UP-fork.$GITHUB_RUN_NUMBER" ;; esac
+          CONF="$(jq -nc --arg v "$V" --arg pk "$UPDATER_PUBKEY" --arg url "$UPDATER_URL" \
+            '{version: $v, build: {beforeBuildCommand: ""}, bundle: {createUpdaterArtifacts: true},
+              plugins: {updater: {pubkey: $pk, endpoints: [$url]}}}')"
+          echo "TAURI_CONF=$CONF" >> "$GITHUB_ENV"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "upstream $UP, building $V"
+
+      - name: Build the installers (signed)
         shell: bash
         run: |
           set -euo pipefail
@@ -181,12 +206,16 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: limusic-windows
-          path: target/release/bundle/nsis/*-setup.exe
+          path: |
+            target/release/bundle/nsis/*-setup.exe
+            target/release/bundle/nsis/*-setup.exe.sig
           if-no-files-found: error
           retention-days: 30
 
   linux:
     runs-on: ubuntu-24.04 # glibc 2.39, as linux-release.yml
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -238,7 +267,22 @@ jobs:
       - name: Tauri CLI
         run: npm install -g "@tauri-apps/cli@2.11.5"
 
-      - name: Build the AppImage and deb (unsigned)
+      - name: Fork version and Tauri config
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || { echo "::error::secret TAURI_SIGNING_PRIVATE_KEY is not set"; exit 1; }
+          UP="$(jq -r .version src-tauri/tauri.conf.json)"
+          case "$UP" in *-*) V="$UP.fork.$GITHUB_RUN_NUMBER" ;; *) V="$UP-fork.$GITHUB_RUN_NUMBER" ;; esac
+          CONF="$(jq -nc --arg v "$V" --arg pk "$UPDATER_PUBKEY" --arg url "$UPDATER_URL" \
+            '{version: $v, build: {beforeBuildCommand: ""}, bundle: {createUpdaterArtifacts: true},
+              plugins: {updater: {pubkey: $pk, endpoints: [$url]}}}')"
+          echo "TAURI_CONF=$CONF" >> "$GITHUB_ENV"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "upstream $UP, building $V"
+
+      - name: Build the AppImage and deb (signed)
         env:
           NO_STRIP: "true"
           APPIMAGE_EXTRACT_AND_RUN: "1"
@@ -253,7 +297,50 @@ jobs:
           name: limusic-linux
           path: |
             target/release/bundle/appimage/*.AppImage
+            target/release/bundle/appimage/*.AppImage.sig
             target/release/bundle/deb/*.deb
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
+
+  release:
+    needs: [windows, linux]
+    if: github.ref == 'refs/heads/feat/join-group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release and latest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.linux.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -la
+          EXE="$(ls *-setup.exe | head -1)"
+          APPIMAGE="$(ls *.AppImage | head -1)"
+          DEB="$(ls *.deb | head -1)"
+          for f in "$EXE" "$APPIMAGE" "$EXE.sig" "$APPIMAGE.sig" "$DEB"; do
+            [ -s "$f" ] || { echo "::error::missing $f"; exit 1; }
+          done
+          TAG="v$V"
+          BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          jq -n --arg v "$V" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg notes "Fork build $V from ${GITHUB_SHA::8}." \
+            --arg wsig "$(cat "$EXE.sig")" --arg wurl "$BASE/$EXE" \
+            --arg lsig "$(cat "$APPIMAGE.sig")" --arg lurl "$BASE/$APPIMAGE" \
+            '{version: $v, notes: $notes, pub_date: $date, platforms: {
+               "windows-x86_64": {signature: $wsig, url: $wurl},
+               "linux-x86_64": {signature: $lsig, url: $lurl}}}' > latest.json
+          cat latest.json
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "Limusic $V (fork)" \
+            --notes "Fork build of upstream $(echo "$V" | sed 's/[.-]fork\.[0-9]*$//'), commit $GITHUB_SHA. Windows: $EXE. Linux: $APPIMAGE (self-updates) or $DEB." \
+            "$EXE" "$EXE.sig" "$APPIMAGE" "$APPIMAGE.sig" "$DEB" latest.json

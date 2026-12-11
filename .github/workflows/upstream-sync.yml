@@ -1,13 +1,18 @@
 name: Upstream sync
 
 # Fork only. Once a week, merge SimoHypers/limusic master into this fork's branch and, when anything
-# new came in, build fresh installers (fork-build.yml). The fork's own changes stay on top: this
-# only ever merges, it never resets or force-pushes.
+# new came in, build, sign and publish a release (fork-build.yml), which installed apps then offer
+# as an update. The fork's own changes stay on top: this only ever merges, it never resets or
+# force-pushes.
 #
-# It stops (red run, no push) when:
-#   - the merge conflicts: resolve it by hand (merge upstream locally, fix, push);
-#   - upstream changed files under .github/workflows: the Actions token may not push those, so
-#     the same manual merge is needed. Nothing is lost either way, the branch stays as it was.
+# Workflow files: the Actions token may not push changes under .github/workflows, and upstream's
+# workflows build upstream's releases, not this fork's. So the merge keeps the fork's workflows as
+# they are (upstream's changes there are recorded as merged and skipped; the run summary lists
+# them). If a build step fork-build.yml copied from upstream goes stale, that build fails and no
+# release is published: installed apps stay on the last good version.
+#
+# It stops (red run, nothing pushed) only on a merge conflict in the code: resolve it by hand
+# (merge upstream locally, fix, push). The branch stays as it was.
 #
 # Scheduled workflows run from the default branch, which is why this fork's default branch is the
 # one carrying the changes.
@@ -45,7 +50,7 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream "$UPSTREAM"
+          git remote add upstream "$UPSTREAM" 2>/dev/null || git remote set-url upstream "$UPSTREAM"
           git fetch --no-tags upstream "$UPSTREAM_BRANCH"
 
           if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
@@ -55,26 +60,38 @@ jobs:
           fi
 
           NEW="$(git rev-list --count "HEAD..upstream/$UPSTREAM_BRANCH")"
-          if ! git merge --no-edit -m "Merge upstream $UPSTREAM_BRANCH into $BRANCH" "upstream/$UPSTREAM_BRANCH"; then
+          PRE="$(git rev-parse HEAD)"
+          BASE="$(git merge-base "$PRE" "upstream/$UPSTREAM_BRANCH")"
+          git merge --no-commit --no-ff "upstream/$UPSTREAM_BRANCH" || true
+
+          # The fork keeps its own workflows, whatever upstream did to them (edits, conflicts, new
+          # files): restore the pre-merge ones and drop files upstream added there.
+          git checkout "$PRE" -- .github/workflows
+          git diff --cached --name-only --diff-filter=A "$PRE" -- .github/workflows | while read -r f; do
+            git rm -q -f -- "$f"
+          done
+          WF="$(git diff --name-only "$BASE" "upstream/$UPSTREAM_BRANCH" -- .github/workflows)"
+
+          CONFLICTS="$(git diff --name-only --diff-filter=U)"
+          if [ -n "$CONFLICTS" ]; then
             {
               echo "## Merge conflict, nothing pushed"
               echo "$NEW new upstream commits conflict with the fork in:"
-              git diff --name-only --diff-filter=U | sed 's/^/- /'
+              echo "$CONFLICTS" | sed 's/^/- /'
               echo
               echo "Merge upstream/$UPSTREAM_BRANCH into $BRANCH by hand, resolve, push."
             } | tee -a "$GITHUB_STEP_SUMMARY"
             git merge --abort
             exit 1
           fi
-
-          WF="$(git diff --name-only ORIG_HEAD HEAD -- .github/workflows)"
+          git commit -q --no-edit -m "Merge upstream $UPSTREAM_BRANCH into $BRANCH"
+          [ -z "$(git diff --name-only "$PRE" HEAD -- .github/workflows)" ] || {
+            echo "::error::the merge changed the fork's workflows"; exit 1; }
           if [ -n "$WF" ]; then
             {
-              echo "## Upstream changed workflow files, nothing pushed"
-              echo "The Actions token may not push these, so this merge has to be pushed by hand:"
+              echo "Upstream workflow changes skipped (the fork keeps its own):"
               echo "$WF" | sed 's/^/- /'
             } | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 1
           fi
 
           git push origin "HEAD:$BRANCH"

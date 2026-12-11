@@ -11,7 +11,8 @@ import { canSelfUpdate, checkBetaUpdate, getSettings, openExternal, releaseNotes
 import { isNewer, isPrerelease } from './version';
 import { getVersion } from '@tauri-apps/api/app';
 
-const RELEASES_URL = 'https://github.com/SimoHypers/limusic/releases/latest';
+// Fork: updates come from this fork's releases (fork-build.yml), signed with the fork's own key.
+const RELEASES_URL = 'https://github.com/CallMeYuuuu/limusic/releases/latest';
 
 /** How often the quiet check repeats while the app stays open. */
 export const QUIET_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -60,7 +61,10 @@ async function look(): Promise<boolean> {
 			// instead of being offered a downgrade to the last release. A dev build after the version
 			// bump is the other build ahead of Latest; it gets the rollback banner, which only costs a
 			// banner in dev.
-			u = await check({ allowDowngrades: !isPrerelease(current) });
+			// Fork: whatever the fork's latest.json names is the build to run. Fork versions are
+			// upstream's plus `fork.<run>`, which semver can't order across an upstream RC -> release
+			// step, so any different version counts (the plugin's `!=`).
+			u = await check({ allowDowngrades: true });
 		}
 	} catch (e) {
 		// The plugin resolves this platform's entry in latest.json BEFORE it compares versions, so a
