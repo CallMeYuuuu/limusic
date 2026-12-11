@@ -2,9 +2,10 @@
 
 <img src="./assets/docs/limusic-github-image.png" alt="Limusic Banner" width="100%">
 
-# Limusic
+# Limusic FORK
 
 **A native desktop YouTube Music client. Rust + Tauri, ad-free, no Electron.**
+**Forked to add support for MultiPC integration**
 
 <p align="center">
   <a href="https://github.com/SimoHypers/limusic/releases/latest"><img alt="GitHub Downloads" src="https://img.shields.io/github/downloads/SimoHypers/limusic/total?style=for-the-badge&label=DOWNLOADS&color=a4c400"></a>
