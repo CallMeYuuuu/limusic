@@ -323,6 +323,8 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
+          # The linux artifact keeps its appimage/ and deb/ folders: flatten them.
+          find . -mindepth 2 -type f -exec mv -t . {} +
           ls -la
           EXE="$(ls *-setup.exe | head -1)"
           APPIMAGE="$(ls *.AppImage | head -1)"
