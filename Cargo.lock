@@ -3555,6 +3555,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rusqlite",
  "rustls",
+ "rustls-platform-verifier",
  "rustypipe-botguard",
  "serde",
  "serde_json",

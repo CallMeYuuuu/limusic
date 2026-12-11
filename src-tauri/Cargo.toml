@@ -55,6 +55,9 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 futures-util = { workspace = true }
 rand = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# Fork: wss trusts the OS certificate store (Windows store, Linux CA bundle), so a CA the user
+# installed (a firewall doing TLS inspection, a home-lab CA) works for the sync server too.
+rustls-platform-verifier = "0.7"
 discord-rich-presence = "1.1.0"
 # Last.fm API signature (api_sig is md5 of the sorted params + secret), and the stable
 # saved-account key (db.rs::account_key).

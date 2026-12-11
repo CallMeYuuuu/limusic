@@ -1006,11 +1006,30 @@ pub(crate) async fn connect_ws(
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
     let socket = connect_first(&addrs).await.map_err(WsError::Io)?;
 
-    let handshake = tokio_tungstenite::client_async_tls_with_config(req, socket, None, None);
+    let handshake =
+        tokio_tungstenite::client_async_tls_with_config(req, socket, None, tls_connector());
     let (ws, _) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await.map_err(|_| {
         WsError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "handshake timed out"))
     })??;
     Ok(ws)
+}
+
+/// TLS for `wss://` that trusts the operating system's certificate store (the Windows store, the
+/// Linux CA bundle) instead of only the bundled Mozilla roots: behind a firewall that inspects TLS
+/// with its own CA, or with a server certificate from a home-lab CA the user installed, the bundled
+/// roots refuse the certificate and the sync server is unreachable although a browser works.
+/// `None` (tungstenite's own webpki roots) if the platform verifier can't be built.
+fn tls_connector() -> Option<tokio_tungstenite::Connector> {
+    use rustls_platform_verifier::ConfigVerifierExt as _;
+    // The platform verifier uses the process-default provider; installing it twice is a no-op.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    match rustls::ClientConfig::with_platform_verifier() {
+        Ok(config) => Some(tokio_tungstenite::Connector::Rustls(Arc::new(config))),
+        Err(e) => {
+            tracing::warn!(error = %e, "listen-together: platform verifier failed");
+            None
+        }
+    }
 }
 
 /// First address that completes a handshake within [`CONNECT_TIMEOUT`], in order.
