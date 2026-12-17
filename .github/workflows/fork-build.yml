@@ -2,18 +2,18 @@ name: Fork builds
 
 # Windows and Linux installers for this fork, signed with the fork's own updater key, published as
 # a GitHub release with a latest.json, which is what the app's auto-update reads. Same build steps
-# as windows-release.yml / linux-release.yml. Also kept as workflow artifacts.
+# as upstream's Windows and Linux release workflows (not kept in this fork). Also kept as workflow artifacts.
 #
 # Version: upstream's from tauri.conf.json plus `fork.<run number>` (1.6.0-rc.3 -> 1.6.0-rc.3.fork.7,
 # 1.6.0 -> 1.6.0-fork.8), so every build is a new version. The fork's updater takes any version
 # that differs from its own (updater.svelte.ts), so ordering across upstream's RC -> release step
 # doesn't matter.
 #
-# Releases only from feat/join-group (the fork's default branch). Needs the repo secret
+# Releases only from master (the fork's default branch). Needs the repo secret
 # TAURI_SIGNING_PRIVATE_KEY, whose public half is UPDATER_PUBKEY below.
 on:
   push:
-    branches: ['feat/**']
+    branches: [master, 'feat/**']
   workflow_dispatch:
 
 permissions:
@@ -305,7 +305,7 @@ jobs:
 
   release:
     needs: [windows, linux]
-    if: github.ref == 'refs/heads/feat/join-group'
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

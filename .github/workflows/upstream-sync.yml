@@ -32,7 +32,7 @@ concurrency:
 env:
   UPSTREAM: https://github.com/SimoHypers/limusic.git
   UPSTREAM_BRANCH: master
-  BRANCH: feat/join-group
+  BRANCH: master
 
 jobs:
   sync:
@@ -67,8 +67,10 @@ jobs:
           # The fork keeps its own workflows, whatever upstream did to them (edits, conflicts, new
           # files): restore the pre-merge ones and drop files upstream added there.
           git checkout "$PRE" -- .github/workflows
-          git diff --cached --name-only --diff-filter=A "$PRE" -- .github/workflows | while read -r f; do
-            git rm -q -f -- "$f"
+          # Anything under .github/workflows the fork didn't have: files upstream added, and
+          # workflows the fork deleted that upstream touched again (a "deleted by us" conflict).
+          git ls-files -- .github/workflows | sort -u | while read -r f; do
+            git cat-file -e "$PRE:$f" 2>/dev/null || git rm -q -f -- "$f"
           done
           WF="$(git diff --name-only "$BASE" "upstream/$UPSTREAM_BRANCH" -- .github/workflows)"
 
