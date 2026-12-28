@@ -1,0 +1,257 @@
+//! Toasts, through the kit's notifications (its stack, hover pause and slide), in a face of our
+//! own: the kind's icon on a tinted disc, the card lit from that side in the kind's colour. The
+//! web UI's `toast` (`player.svelte.ts`).
+
+use gpui::{
+    div, linear_color_stop, linear_gradient, prelude::*, px, App, FontWeight, Hsla, SharedString,
+};
+use gpui_component::notification::Notification;
+use gpui_component::{ActiveTheme as _, Theme, WindowExt as _};
+
+use limusic_core::orchestrator::NOT_OFFERED;
+
+use crate::i18n::{t, tf};
+
+/// The air between the toast and the player bar's card, or the window's foot when nothing plays.
+const AIR: f32 = 12.;
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Info,
+    Success,
+    Error,
+}
+
+pub fn error(cx: &mut App, msg: impl AsRef<str>) {
+    show(cx, Kind::Error, words(msg.as_ref()).into());
+}
+
+/// `raw` in the listener's language where we know it: a dead connection, or audio servers that stay
+/// silent while the rest of YouTube answers (the engine's `ResolveError::StreamsUnreachable`).
+pub(super) fn words(raw: &str) -> String {
+    if raw.contains("audio servers did not answer") {
+        return t("errors.streams_unreachable");
+    }
+    if raw.contains(NOT_OFFERED) {
+        return t("errors.not_offered");
+    }
+    friendly(raw, &t("errors.unreachable"))
+}
+
+/// What the engine says happened by itself: a song it skipped, a hint about a room.
+pub fn notice(cx: &mut App, msg: &str) {
+    info(cx, notice_words(msg));
+}
+
+fn notice_words(msg: &str) -> String {
+    match msg.strip_prefix(&format!("Skipped ({NOT_OFFERED}): ")) {
+        Some(title) => tf("errors.not_offered_skip", &[("title", title)]),
+        None => msg.to_owned(),
+    }
+}
+
+pub fn success(cx: &mut App, msg: impl Into<SharedString>) {
+    show(cx, Kind::Success, msg.into());
+}
+
+pub fn info(cx: &mut App, msg: impl Into<SharedString>) {
+    show(cx, Kind::Info, msg.into());
+}
+
+/// A success with a link the listener may want to follow (a form to report something on): a small
+/// button that opens `url` and closes the toast, which still hides by itself.
+pub fn success_link(cx: &mut App, msg: impl Into<SharedString>, label: String, url: &'static str) {
+    show_with(cx, Kind::Success, msg.into(), Some((label, url)));
+}
+
+fn show(cx: &mut App, kind: Kind, msg: SharedString) {
+    show_with(cx, kind, msg, None);
+}
+
+fn show_with(cx: &mut App, kind: Kind, msg: SharedString, link: Option<(String, &'static str)>) {
+    // Deferred: a click handler runs while its window is being updated, and an update of the same
+    // window from inside it fails.
+    cx.defer(move |cx| {
+        // Just above the player bar's card (D72), read as each toast comes.
+        // shortcut: a toast already up keeps its place if the card or the update banner comes or
+        // goes under it, and it can cover the selection bar; move both with the card if that turns
+        // out to bother anyone.
+        // Over the update banner while it is up, as the web stacks them.
+        Theme::global_mut(cx).notification.margins.bottom =
+            px(super::foot(cx) + super::updates::lift(cx) + AIR);
+        // The main window's: the mini player's has no kit root to show them, nor any place to.
+        if let Some(w) = cx.try_global::<super::Main>().and_then(|m| m.window) {
+            let note = note(kind, msg, cx).when_some(link, |n, (label, url)| {
+                n.action(move |_, _, cx| {
+                    let me = cx.entity();
+                    super::widgets::button("toast-link").outline().label(label.clone()).on_click(
+                        move |_, window, cx| {
+                            cx.open_url(url);
+                            me.update(cx, |n, cx| n.dismiss(window, cx));
+                        },
+                    )
+                })
+                // `action` turns hiding off: this one is a passing offer, not a question.
+                .autohide(true)
+            });
+            // Untyped: a typed handle's update holds the kit root, which the notification reads.
+            let w = gpui::AnyWindowHandle::from(w);
+            let _ = w.update(cx, |_, window, cx| window.push_notification(note, cx));
+        }
+    });
+}
+
+fn note(kind: Kind, msg: SharedString, cx: &App) -> Notification {
+    let theme = cx.theme();
+    // Opaque: it floats over covers and the player bar (D47).
+    let base = Hsla { a: 1., ..theme.popover };
+    let ink = ink(kind, cx);
+    Notification::new()
+        .content(move |_, _, cx| face(kind, &msg, cx).into_any_element())
+        .rounded(crate::theme::radius_xl())
+        .border_color(theme.border.blend(ink.opacity(0.25)))
+        .bg(linear_gradient(
+            90.,
+            linear_color_stop(base.blend(ink.opacity(0.14)), 0.),
+            linear_color_stop(base, 0.55),
+        ))
+        .py_3()
+        .pl_3()
+        .pr_4()
+}
+
+/// The kind's colour: the web's icon colours (success in primary, a notice in muted text).
+fn ink(kind: Kind, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    match kind {
+        Kind::Info => theme.foreground,
+        Kind::Success => theme.success,
+        Kind::Error => theme.danger,
+    }
+}
+
+fn face(kind: Kind, msg: &SharedString, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let ink = ink(kind, cx);
+    let glyph = match kind {
+        Kind::Info => "InformationCircleIcon",
+        Kind::Success => "CheckmarkCircle02Icon",
+        Kind::Error => "AlertCircleIcon",
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        // Room for the kit's close button, which shows over the top right on hover.
+        .pr_5()
+        .child(
+            div()
+                .flex_none()
+                .size(px(32.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(ink.opacity(0.16))
+                .child(super::widgets::icon(glyph).size(px(18.)).text_color(ink)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .line_clamp(3)
+                .child(msg.clone()),
+        )
+}
+
+/// The web UI's `friendlyNetError` (`neterr.ts`): a dead connection reads as `offline`, keeping
+/// whatever the caller put before the transport's words. Anything else passes through untouched,
+/// so a real error can still be copied into an issue.
+pub(super) fn friendly(raw: &str, offline: &str) -> String {
+    let Some(at) = net_at(raw) else { return raw.to_owned() };
+    // The transport's own `http: ` / `json: ` prefix goes with it.
+    let head = raw[..at].trim_end();
+    let head = head.strip_suffix("http:").or_else(|| head.strip_suffix("json:")).unwrap_or(head);
+    match head.trim() {
+        "" => offline.to_owned(),
+        head => format!("{head} {offline}"),
+    }
+}
+
+/// A dead connection, rather than a refusal (`isUnreachable` in `neterr.ts`).
+pub fn is_unreachable(raw: &str) -> bool {
+    net_at(raw).is_some()
+}
+
+/// Where the transport's words for a dead connection start in `raw`.
+fn net_at(raw: &str) -> Option<usize> {
+    const NET: &[&str] = &[
+        "error sending request",
+        "request or response body error",
+        "error trying to connect",
+        "dns error",
+        "failed to lookup address",
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "network is unreachable",
+        "no route to host",
+        "operation timed out",
+        "could not reach youtube",
+    ];
+    let lower = raw.to_ascii_lowercase(); // same byte offsets as `raw`
+    NET.iter().filter_map(|n| lower.find(n)).min()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{friendly, is_unreachable, notice_words, words, NOT_OFFERED};
+    use crate::i18n::{t, tf};
+    use limusic_core::orchestrator::ResolveError;
+
+    const OFF: &str = "Offline.";
+
+    #[test]
+    fn network_failures_read_as_one_sentence() {
+        let req =
+            "http: error sending request for url (https://music.youtube.com/youtubei/v1/browse)";
+        assert_eq!(friendly(req, OFF), OFF);
+        assert_eq!(
+            friendly("could not reach YouTube. Check your connection (no client answered)", OFF),
+            OFF
+        );
+        assert_eq!(
+            friendly(&format!("Couldn't sort this playlist: {req}"), OFF),
+            "Couldn't sort this playlist: Offline."
+        );
+        assert_eq!(friendly("Sign in first to use this.", OFF), "Sign in first to use this.");
+    }
+
+    /// The engine's outages are told in the listener's words, and not as each other: with only the
+    /// audio servers out of reach, "can't reach YouTube Music" is untrue on a page that just loaded.
+    #[test]
+    fn the_engines_outages_are_recognised() {
+        let says = |e: ResolveError| words(&e.to_string());
+        let id = || "dQw4w9WgXcQ".to_owned();
+        assert_eq!(says(ResolveError::Unreachable(id())), t("errors.unreachable"));
+        for e in [ResolveError::StreamsUnreachable(id()), ResolveError::StreamSilent(id())] {
+            assert_eq!(says(e), t("errors.streams_unreachable"));
+        }
+        assert_ne!(t("errors.streams_unreachable"), "errors.streams_unreachable");
+    }
+
+    #[test]
+    fn a_country_without_youtube_music_is_said_in_our_words() {
+        let e = ResolveError::NotOffered("abc".into()).to_string();
+        assert_eq!(words(&e), t("errors.not_offered"));
+        assert!(!is_unreachable(&e));
+        // As `emit_skip` writes it.
+        let skipped = notice_words(&format!("Skipped ({NOT_OFFERED}): Song"));
+        assert_eq!(skipped, tf("errors.not_offered_skip", &[("title", "Song")]));
+        assert!(skipped.contains("Song"));
+        assert_eq!(notice_words("Skipped (unavailable): Song"), "Skipped (unavailable): Song");
+    }
+}

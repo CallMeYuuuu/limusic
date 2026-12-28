@@ -1,16 +1,16 @@
 name: Fork builds
 
-# Windows and Linux installers for this fork, signed with the fork's own updater key, published as
-# a GitHub release with a latest.json, which is what the app's auto-update reads. Same build steps
-# as upstream's Windows and Linux release workflows (not kept in this fork). Also kept as workflow artifacts.
+# Windows and Linux installers for this fork, signed with the fork's own updater key and published
+# as a GitHub release with a native.json, which is what the app's auto-update reads.
 #
-# Version: upstream's from tauri.conf.json plus `fork.<run number>` (1.6.0-rc.3 -> 1.6.0-rc.3.fork.7,
-# 1.6.0 -> 1.6.0-fork.8), so every build is a new version. The fork's updater takes any version
-# that differs from its own (updater.svelte.ts), so ordering across upstream's RC -> release step
-# doesn't matter.
+# `linux`, `windows` and `windows-setup` are upstream's native.yml (not kept in this fork) plus the
+# fork-stamp step, which gives the build its version (`<upstream>+fork.<run number>`), update address
+# and key. When a build fails after an upstream sync, compare them with upstream's native.yml.
 #
-# Releases only from master (the fork's default branch). Needs the repo secret
-# TAURI_SIGNING_PRIVATE_KEY, whose public half is UPDATER_PUBKEY below.
+# Releases only from master. The manifest is native.json and not latest.json, which the fork's old
+# Tauri app (1.6) reads: it must not install this app over itself.
+#
+# Needs the repo secret TAURI_SIGNING_PRIVATE_KEY, whose public half is UPDATER_PUBKEY below.
 on:
   push:
     branches: [master, 'feat/**']
@@ -24,325 +24,350 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  MPV_DEV_URL: https://github.com/SimoHypers/limusic/releases/download/deps/libmpv-2-x86_64-20260610-git-304426c.7z
-  MPV_DEV_SHA256: af708edcdf6ed12ac7b2bb31b4cbeba0bf7d4eef345a715ef5de782c0ddd6671
-  MPV_DIR: ${{ github.workspace }}\.libmpv
   UPDATER_PUBKEY: dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYxM0Y5NDA5MjQ3OUI3RTYKUldUbXQza2tDWlEvWVF5NmxsYURwcEdEMTFSSTFRY2FlRGp5dUdXTkI4UzdPVENsYzhBWkUxYlEK
-  UPDATER_URL: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
-  TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 60
+  linux:
+    # 24.04 for libmpv 2 (22.04 ships libmpv 1, which the libmpv2 crate cannot use). Its glibc,
+    # 2.39, is the floor for the Linux test build.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
 
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
-          version: 10
+          components: rustfmt
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      # native/ is its own workspace building into the repo's target/ (native/.cargo/config.toml).
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
+          workspaces: |
+            . -> target
+            native -> ../target
 
-      - name: Frontend deps
+      # GPUI's half: xkbcommon, wayland, fontconfig, freetype. limusic-login's half: WebKitGTK and
+      # GTK. The engine's: libmpv, dbus, openssl. The packages': dpkg-dev and rpm. Retried like
+      # checks.yml: Ubuntu's mirrors answer 503 for minutes at a time.
+      - name: Build deps
+        run: |
+          for attempt in 1 2 3; do
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+              libwebkit2gtk-4.1-dev libgtk-3-dev libssl-dev libdbus-1-dev libmpv-dev \
+              libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libfreetype-dev \
+              squashfs-tools dpkg-dev rpm \
+              && exit 0
+            [ "$attempt" = 3 ] && exit 1
+            echo "::warning::apt failed on attempt $attempt, retrying in 60 s"
+            sleep 60
+          done
+
+      # checks.yml's rustfmt job does not reach native/: it is a separate workspace.
+      - name: cargo fmt --check (native)
+        working-directory: native
+        run: cargo fmt --check
+
+      # Last.fm's keys, baked the way the release workflows bake them (crates/core/build.rs reads
+      # this file). Empty on a pull request from a fork: that build has no Last.fm, as a dev build.
+      - name: Last.fm keys
         shell: bash
-        run: cd ui && pnpm install --frozen-lockfile
+        env:
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
+        run: |
+          if [ -n "$LASTFM_API_KEY" ] && [ -n "$LASTFM_API_SECRET" ]; then
+            printf 'LIMUSIC_LASTFM_API_KEY=%s\nLIMUSIC_LASTFM_API_SECRET=%s\n' \
+              "$LASTFM_API_KEY" "$LASTFM_API_SECRET" > crates/core/lastfm.keys
+          fi
+
+      - name: Player-cipher registry
+        shell: bash
+        run: ./scripts/bake-cipher.sh
+
+      - name: cargo test (native)
+        working-directory: native
+        run: cargo test --release
+
+      # After the tests, which run on upstream's version and channel as upstream runs them.
+      - name: Fork version and update channel
+        shell: bash
+        run: bash <(tr -d '\r' < scripts/fork-stamp.sh) "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY" "$UPDATER_PUBKEY"
+
+      - name: Build limusic-login
+        run: cargo build --release -p limusic-login
+
+      - name: Build limusic-native
+        working-directory: native
+        run: cargo build --release
+
+      # The artifact's zip drops the executable bit: testers chmod +x it, as with any AppImage.
+      - name: AppImage
+        run: native/packaging/linux/appimage.sh target/release limusic-native-x86_64.AppImage
+
+      # Through the image's AppRun, as the classic app tests a download (D119): it must print the
+      # version. Extracted, as runners have no FUSE.
+      - name: AppImage self-check
+        run: APPIMAGE_EXTRACT_AND_RUN=1 ./limusic-native-x86_64.AppImage --self-check
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: limusic-native-linux
+          path: limusic-native-x86_64.AppImage
+          retention-days: 14
+
+      # The same two binaries, installed by the system's package manager with what they load (D129).
+      - name: .deb and .rpm
+        run: native/packaging/linux/packages.sh target/release packages
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: limusic-native-linux-deb
+          path: packages/limusic-native-x86_64.deb
+          retention-days: 14
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: limusic-native-linux-rpm
+          path: packages/limusic-native-x86_64.rpm
+          retention-days: 14
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Rust (MSVC)
         shell: bash
         run: rustup default stable-msvc
 
-      - name: Resolve RUSTFLAGS (linker + libmpv link path)
+      # Before rust-cache: its key and cargo's fingerprints both hash RUSTFLAGS. The dynamic C
+      # runtime (no crt-static) on purpose: V8's prebuilt library is built against it.
+      - name: RUSTFLAGS (libmpv link path)
         shell: bash
-        run: |
-          set -euo pipefail
-          FLAGS="-L native=${{ github.workspace }}\.libmpv"
-          SYSROOT="$(rustc --print sysroot | tr '\\' '/')"
-          RUST_LLD="$SYSROOT/lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe"
-          if [ -f "$RUST_LLD" ]; then
-            FLAGS="$FLAGS -C linker-flavor=lld-link -C linker=$RUST_LLD"
-            echo "linking with rust-lld ($RUST_LLD)"
-          else
-            echo "::warning::rust-lld not found at $RUST_LLD, falling back to MSVC link.exe"
-          fi
-          echo "RUSTFLAGS=$FLAGS" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=$FLAGS"
-
+        run: echo "RUSTFLAGS=-L native=${{ github.workspace }}\.libmpv" >> "$GITHUB_ENV"
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          workspaces: . -> target
+          workspaces: |
+            . -> target
+            native -> ../target
 
-      - name: Tauri CLI
+      - name: libmpv
+        shell: pwsh
+        run: ./native/libmpv-windows.ps1
+
+      # The test binary imports libmpv-2.dll when it loads.
+      # Last.fm's keys, baked the way the release workflows bake them (crates/core/build.rs reads
+      # this file). Empty on a pull request from a fork: that build has no Last.fm, as a dev build.
+      - name: Last.fm keys
         shell: bash
-        run: npm install -g "@tauri-apps/cli@2.11.5"
+        env:
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
+        run: |
+          if [ -n "$LASTFM_API_KEY" ] && [ -n "$LASTFM_API_SECRET" ]; then
+            printf 'LIMUSIC_LASTFM_API_KEY=%s\nLIMUSIC_LASTFM_API_SECRET=%s\n' \
+              "$LASTFM_API_KEY" "$LASTFM_API_SECRET" > crates/core/lastfm.keys
+          fi
 
-      - name: Build the libmpv import library
+      - name: Player-cipher registry
+        shell: bash
+        run: ./scripts/bake-cipher.sh
+
+      - name: cargo test (native)
+        shell: pwsh
+        working-directory: native
+        run: |
+          $env:PATH = "${{ github.workspace }}\.libmpv;$env:PATH"
+          cargo test --release
+
+      # The engine's one crate with code of its own for Windows (DirectML, the VC++ runtime check).
+      - name: cargo test (karaoke)
+        run: cargo test --release -p karaoke
+
+      # One cargo call per step: pwsh only fails a step on its last command's exit code.
+      # After the tests, which run on upstream's version and channel as upstream runs them.
+      - name: Fork version and update channel
+        shell: bash
+        run: bash <(tr -d '\r' < scripts/fork-stamp.sh) "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY" "$UPDATER_PUBKEY"
+
+      - name: Build limusic-login
+        run: cargo build --release -p limusic-login
+
+      - name: Build limusic-native
+        working-directory: native
+        run: cargo build --release
+
+      # A DLL the exe loads at start is one every user's machine must have (#436).
+      - name: Import table check
+        shell: pwsh
+        run: ./scripts/check-windows-imports.ps1 -Exe target/release/limusic-native.exe
+
+      # Both exes import the Visual C++ runtime, and karaoke's ONNX Runtime also the msvcp140 two;
+      # a clean Windows has none of them. Taken from Visual Studio's redistributable folder, which
+      # is meant for shipping beside an app. The minimum is VC_RUNTIME_MIN in
+      # crates/karaoke/src/runtime.rs: an older one here turns karaoke off for everyone.
+      - name: Package
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path "$env:MPV_DIR" | Out-Null
-          curl.exe -fsSL -o "$env:MPV_DIR\mpv-dev.7z" "$env:MPV_DEV_URL"
-          if ((Get-FileHash "$env:MPV_DIR\mpv-dev.7z" -Algorithm SHA256).Hash -ne $env:MPV_DEV_SHA256) { throw "mpv-dev.7z does not match MPV_DEV_SHA256" }
-          7z x "$env:MPV_DIR\mpv-dev.7z" -o"$env:MPV_DIR" -y | Out-Null
-          if (-not (Test-Path "$env:MPV_DIR\libmpv-2.dll")) { throw "libmpv-2.dll not found in the dev package — did MPV_DEV_URL change shape?" }
-
-          # dumpbin/lib live in the MSVC toolchain. (cargo itself finds MSVC on its own; this is
-          # only so we can run the two tools.)
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products * -property installationPath
-          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
-          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
-
-          Set-Location "$env:MPV_DIR"
-          $names = & dumpbin /exports libmpv-2.dll |
-            Select-String -Pattern '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\w+)' |
-            ForEach-Object { $_.Matches[0].Groups[1].Value }
-          if ($names.Count -lt 50) { throw "parsed only $($names.Count) exports from libmpv-2.dll — dumpbin output format changed?" }
-          @("EXPORTS") + ($names | ForEach-Object { "    $_" }) | Set-Content -Path mpv.def -Encoding ascii
-          & lib /def:mpv.def /name:libmpv-2.dll /out:mpv.lib /machine:x64
-          if (-not (Test-Path "$env:MPV_DIR\mpv.lib")) { throw "lib.exe did not produce mpv.lib" }
-
-          # Every DLL libmpv imports has to be part of Windows itself, or the app cannot start on a PC
-          # that lacks it (#436: vulkan-1.dll comes with GPU drivers, not with Windows). A bump that
-          # adds an import fails here until someone checks the new name ships with Windows and adds it.
-          $system = @('ADVAPI32.dll', 'AVICAP32.dll', 'AVRT.dll', 'bcrypt.dll', 'bcryptprimitives.dll',
-            'CFGMGR32.dll', 'CRYPT32.dll', 'd2d1.dll', 'dwmapi.dll', 'DWrite.dll', 'GDI32.dll', 'IMM32.dll',
-            'IPHLPAPI.DLL', 'KERNEL32.dll', 'Normaliz.dll', 'ntdll.dll', 'ole32.dll', 'OLEAUT32.dll',
-            'OPENGL32.dll', 'Secur32.dll', 'SETUPAPI.dll', 'SHCORE.dll', 'SHELL32.dll', 'SHLWAPI.dll',
-            'USER32.dll', 'UxTheme.dll', 'VERSION.dll', 'WINMM.dll', 'WLDAP32.dll', 'WS2_32.dll')
-          $imports = & dumpbin /dependents libmpv-2.dll |
-            Select-String -Pattern '^\s+(\S+\.dll)\s*$' |
-            ForEach-Object { $_.Matches[0].Groups[1].Value }
-          if ($imports.Count -lt 10) { throw "parsed only $($imports.Count) imports from libmpv-2.dll, dumpbin output format changed?" }
-          $foreign = $imports | Where-Object { $_ -notlike 'api-ms-win-*' -and $system -notcontains $_ }
-          if ($foreign) { throw "libmpv-2.dll imports DLLs that are not part of Windows: $($foreign -join ', ')" }
-          Write-Host "libmpv-2.dll imports $($imports.Count) DLLs, all part of Windows"
-          Write-Host "mpv.lib built from $($names.Count) exports"
-
-          # tauri.windows.conf.json lists libmpv-2.dll under bundle.resources, so the installer
-          # places it next to the exe. Without this the app builds but won't start.
-          Copy-Item "$env:MPV_DIR\libmpv-2.dll" "$env:GITHUB_WORKSPACE\src-tauri\libmpv-2.dll" -Force
-
-      # onnxruntime.dll needs the VC++ runtime, and the user should not have to install the redistributable.
-      # These copies go into the installer (resource folder "vcruntime"); they are only loaded when karaoke is
-      # turned on. The minimum matches VC_RUNTIME_MIN in crates/karaoke/src/runtime.rs.
-
-      - name: VC++ runtime (bundled)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products * -property installationPath
-          if (-not $vs) { throw "Visual Studio not found" }
-          $msvc = Join-Path $vs "VC\Redist\MSVC"
-          $defaultTxt = Join-Path $vs "VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt"
-          if (Test-Path $defaultTxt) {
-              $redistVersion = (Get-Content -Raw $defaultTxt).Trim()
-          } else {
-              $redistVersion = (Get-ChildItem -Path $msvc -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+' } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).Name
-              if (-not $redistVersion) { throw "no MSVC redist version found in $msvc" }
+          New-Item -ItemType Directory -Force -Path limusic-native | Out-Null
+          Copy-Item target\release\limusic-native.exe, target\release\limusic-login.exe, .libmpv\libmpv-2.dll limusic-native\
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
+          if (-not $crt) { throw "no Visual C++ redistributable folder under $vs" }
+          foreach ($dll in 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll') {
+            $v = (Get-Item "$($crt.FullName)\$dll").VersionInfo
+            if ([version]"$($v.FileMajorPart).$($v.FileMinorPart)" -lt [version]'14.44') {
+              throw "$dll is $($v.FileVersion), older than 14.44"
+            }
+            Copy-Item "$($crt.FullName)\$dll" limusic-native\
           }
-          $x64Folder = Join-Path $msvc "$redistVersion\x64"
-          $crt = Get-ChildItem -Directory -Path $x64Folder -Filter 'Microsoft.VC*.CRT' | Sort-Object Name -Descending | Select-Object -First 1
-          if (-not $crt) {
-              $found = (Get-ChildItem -Directory -Path $x64Folder -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ', '
-              throw "no CRT folder matching Microsoft.VC*.CRT found in $x64Folder (folders found: $found)"
-          }
-          $crtDir = $crt.FullName
-
-          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\src-tauri\vcruntime" | Out-Null
-          foreach ($dll in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll')) {
-              $src = Join-Path $crtDir $dll
-              if (-not (Test-Path $src)) { throw "missing $dll in $crtDir" }
-              Copy-Item $src -Destination "$env:GITHUB_WORKSPACE\src-tauri\vcruntime\$dll" -Force
-          }
-          foreach ($dll in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll')) {
-              $dest = Join-Path "$env:GITHUB_WORKSPACE\src-tauri\vcruntime" $dll
-              if (-not (Test-Path $dest)) { throw "missing $dll in destination" }
-              $item = Get-Item $dest
-              $vi = $item.VersionInfo
-              $major = $vi.FileMajorPart
-              $minor = $vi.FileMinorPart
-              if (-not ($major -gt 14 -or ($major -eq 14 -and $minor -ge 44))) {
-                  throw "$dll version $major.$minor is older than 14.44"
-              }
-              Write-Host "$dll version $major.$minor size $($item.Length)"
-          }
-
-      # The gitignored src-tauri/lastfm.keys (read by build.rs) obviously isn't in the checkout —
-      # recreate it from repo secrets so Windows builds scrobble too. Missing secrets are a warning,
-      # not a failure: the app is fully functional without Last.fm.
-
-      - name: Fork version and Tauri config
-        id: ver
-        shell: bash
-        run: |
-          set -euo pipefail
-          [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || { echo "::error::secret TAURI_SIGNING_PRIVATE_KEY is not set"; exit 1; }
-          UP="$(jq -r .version src-tauri/tauri.conf.json)"
-          case "$UP" in *-*) V="$UP.fork.$GITHUB_RUN_NUMBER" ;; *) V="$UP-fork.$GITHUB_RUN_NUMBER" ;; esac
-          CONF="$(jq -nc --arg v "$V" --arg pk "$UPDATER_PUBKEY" --arg url "$UPDATER_URL" \
-            '{version: $v, build: {beforeBuildCommand: ""}, bundle: {createUpdaterArtifacts: true},
-              plugins: {updater: {pubkey: $pk, endpoints: [$url]}}}')"
-          echo "TAURI_CONF=$CONF" >> "$GITHUB_ENV"
-          echo "version=$V" >> "$GITHUB_OUTPUT"
-          echo "upstream $UP, building $V"
-
-      - name: Build the installers (signed)
-        shell: bash
-        run: |
-          set -euo pipefail
-          (cd ui && pnpm build)
-          tauri build --bundles nsis --config "$TAURI_CONF"
+          Get-ChildItem limusic-native
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: limusic-windows
-          path: |
-            target/release/bundle/nsis/*-setup.exe
-            target/release/bundle/nsis/*-setup.exe.sig
-          if-no-files-found: error
-          retention-days: 30
+          name: limusic-native-windows
+          path: limusic-native/
+          retention-days: 14
 
-  linux:
-    runs-on: ubuntu-24.04 # glibc 2.39, as linux-release.yml
-    outputs:
-      version: ${{ steps.ver.outputs.version }}
-    timeout-minutes: 60
+  # The setup, made on Linux from the Windows build with Ubuntu's NSIS (native/packaging/windows).
+  windows-setup:
+    needs: windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: limusic-native-windows
+          path: build
+
+      - name: NSIS
+        run: |
+          for attempt in 1 2 3; do
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends nsis && exit 0
+            [ "$attempt" = 3 ] && exit 1
+            echo "::warning::apt failed on attempt $attempt, retrying in 60 s"
+            sleep 60
+          done
+
+      - name: Fork version and update channel
+        shell: bash
+        run: bash <(tr -d '\r' < scripts/fork-stamp.sh) "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY" "$UPDATER_PUBKEY"
+
+      - name: Setup
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' native/Cargo.toml | head -1)"
+          makensis -V2 -DVERSION="$VERSION" -DSRC="$PWD/build" -DICON="$PWD/assets/icons/icon.ico" \
+            -DOUT="$PWD/limusic-native-setup.exe" native/packaging/windows/installer.nsi
+          ls -l limusic-native-setup.exe
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: limusic-native-windows-setup
+          path: limusic-native-setup.exe
+          retention-days: 14
+
+  # Compiles and runs nothing it downloaded beside the signing key. Signs on every branch, so a
+  # broken key shows before master; publishes on master only.
+  release:
+    needs: [linux, windows-setup]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the release
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - name: Build deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
-            libssl-dev libdbus-1-dev libmpv-dev patchelf file \
-            libjack-jackd2-0 glib-networking dconf-gsettings-backend mold \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-gl \
-            gstreamer1.0-libav gstreamer1.0-alsa
-          # libjack: linuxdeploy excludes it, so fix-appdir-tls.sh copies it in by hand.
-          # glib-networking: supplies the gio TLS module that gets bundled. Without it the webview
-          # has no TLS backend at all, which is the bug that started this whole saga.
-          # dconf-gsettings-backend: the GSettings module that gets bundled. On Wayland GTK reads
-          # the desktop's button layout, cursor, fonts and icons through it.
-          # gstreamer1.0-*: WebKit decodes every <video> through GStreamer, and linuxdeploy bundles
-          # the core libraries without a single plugin, which aborted the web process on every
-          # music video in v0.5.0. These packages put the plugins on disk; fix-appdir-tls.sh copies
-          # the ones a music video needs into the AppDir by name.
-
-      # pnpm before setup-node, so `cache: pnpm` below can find the binary and cache its store.
-      # Same shape as website.yml.
-
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          version: 10
+          path: dist
+
+      # `+` stays out of the file names; the tag must be the one release_page (update.rs) links to.
+      - name: Names
+        run: |
+          set -euo pipefail
+          BASE="$(sed -n 's/^version = "\(.*\)"$/\1/p' native/Cargo.toml | head -1)"
+          VERSION="$BASE+fork.$GITHUB_RUN_NUMBER"
+          FILE="$BASE-fork.$GITHUB_RUN_NUMBER"
+          case "$BASE" in *-*) TAG="native-v$VERSION" ;; *) TAG="v$VERSION" ;; esac
+          mkdir out
+          mv dist/limusic-native-linux/limusic-native-x86_64.AppImage "out/limusic_${FILE}_amd64.AppImage"
+          mv dist/limusic-native-linux-deb/limusic-native-x86_64.deb "out/limusic_${FILE}_amd64.deb"
+          mv dist/limusic-native-linux-rpm/limusic-native-x86_64.rpm "out/limusic_${FILE}_x86_64.rpm"
+          mv dist/limusic-native-windows-setup/limusic-native-setup.exe "out/limusic_${FILE}_x64-setup.exe"
+          {
+            echo "BASE=$BASE"; echo "VERSION=$VERSION"; echo "TAG=$TAG"
+            echo "APPIMAGE=out/limusic_${FILE}_amd64.AppImage"
+            echo "SETUP=out/limusic_${FILE}_x64-setup.exe"
+          } >> "$GITHUB_ENV"
+          ls -l out
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
 
-      - name: Frontend deps
-        shell: bash
-        run: cd ui && pnpm install --frozen-lockfile
-
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: . -> target
-
-      - name: Tauri CLI
-        run: npm install -g "@tauri-apps/cli@2.11.5"
-
-      - name: Fork version and Tauri config
-        id: ver
-        shell: bash
-        run: |
-          set -euo pipefail
-          [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || { echo "::error::secret TAURI_SIGNING_PRIVATE_KEY is not set"; exit 1; }
-          UP="$(jq -r .version src-tauri/tauri.conf.json)"
-          case "$UP" in *-*) V="$UP.fork.$GITHUB_RUN_NUMBER" ;; *) V="$UP-fork.$GITHUB_RUN_NUMBER" ;; esac
-          CONF="$(jq -nc --arg v "$V" --arg pk "$UPDATER_PUBKEY" --arg url "$UPDATER_URL" \
-            '{version: $v, build: {beforeBuildCommand: ""}, bundle: {createUpdaterArtifacts: true},
-              plugins: {updater: {pubkey: $pk, endpoints: [$url]}}}')"
-          echo "TAURI_CONF=$CONF" >> "$GITHUB_ENV"
-          echo "version=$V" >> "$GITHUB_OUTPUT"
-          echo "upstream $UP, building $V"
-
-      - name: Build the AppImage and deb (signed)
+      - name: Sign
         env:
-          NO_STRIP: "true"
-          APPIMAGE_EXTRACT_AND_RUN: "1"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          (cd ui && pnpm build)
-          tauri build --bundles appimage,deb --config "$TAURI_CONF"
-          scripts/fix-appdir-tls.sh
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: limusic-linux
-          path: |
-            target/release/bundle/appimage/*.AppImage
-            target/release/bundle/appimage/*.AppImage.sig
-            target/release/bundle/deb/*.deb
-          if-no-files-found: error
-          retention-days: 30
-          compression-level: 0
-
-  release:
-    needs: [windows, linux]
-    if: github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write # create the release
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Publish the release and latest.json
-        env:
-          GH_TOKEN: ${{ github.token }}
-          V: ${{ needs.linux.outputs.version }}
-        run: |
-          set -euo pipefail
-          cd dist
-          # The linux artifact keeps its appimage/ and deb/ folders: flatten them.
-          find . -mindepth 2 -type f -exec mv -t . {} +
-          ls -la
-          EXE="$(ls *-setup.exe | head -1)"
-          APPIMAGE="$(ls *.AppImage | head -1)"
-          DEB="$(ls *.deb | head -1)"
-          for f in "$EXE" "$APPIMAGE" "$EXE.sig" "$APPIMAGE.sig" "$DEB"; do
-            [ -s "$f" ] || { echo "::error::missing $f"; exit 1; }
+          [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || { echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set"; exit 1; }
+          npm install -g "@tauri-apps/cli@2.11.5"
+          for f in "$APPIMAGE" "$SETUP"; do
+            tauri signer sign --password "" "$f"
+            [ -f "$f.sig" ] || { echo "::error::no signature for $f"; exit 1; }
           done
-          TAG="v$V"
-          BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
-          jq -n --arg v "$V" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --arg notes "Fork build $V from ${GITHUB_SHA::8}." \
-            --arg wsig "$(cat "$EXE.sig")" --arg wurl "$BASE/$EXE" \
-            --arg lsig "$(cat "$APPIMAGE.sig")" --arg lurl "$BASE/$APPIMAGE" \
-            '{version: $v, notes: $notes, pub_date: $date, platforms: {
-               "windows-x86_64": {signature: $wsig, url: $wurl},
-               "linux-x86_64": {signature: $lsig, url: $lurl}}}' > latest.json
-          cat latest.json
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-            --title "Limusic $V (fork)" \
-            --notes "Fork build of upstream $(echo "$V" | sed 's/[.-]fork\.[0-9]*$//'), commit $GITHUB_SHA. Windows: $EXE. Linux: $APPIMAGE (self-updates) or $DEB." \
-            "$EXE" "$EXE.sig" "$APPIMAGE" "$APPIMAGE.sig" "$DEB" latest.json
+
+      # The check the app makes on an update, with the key the builds were given.
+      - name: Verify the signatures
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
+          printf '%s' "$UPDATER_PUBKEY" | base64 -d > "$RUNNER_TEMP/fork.pub"
+          for f in "$APPIMAGE" "$SETUP"; do
+            base64 -d < "$f.sig" > "$RUNNER_TEMP/sig"
+            minisign -V -p "$RUNNER_TEMP/fork.pub" -x "$RUNNER_TEMP/sig" -m "$f"
+          done
+
+      - name: native.json
+        run: |
+          set -euo pipefail
+          entry() {
+            jq -n --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$(basename "$1")" \
+              --rawfile sig "$1.sig" '{url: $url, signature: ($sig | rtrimstr("\n"))}'
+          }
+          jq -n --arg v "$VERSION" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --argjson linux "$(entry "$APPIMAGE")" --argjson windows "$(entry "$SETUP")" \
+            '{version: $v, notes: "", pub_date: $date,
+              platforms: {"linux-x86_64-appimage": $linux, "windows-x86_64-nsis": $windows}}' > out/native.json
+          cat out/native.json
+
+      # A draft until every file is up: the updater reads the latest release, so a half uploaded one
+      # must never be it.
+      - name: Publish
+        if: github.ref == 'refs/heads/master'
+        run: |
+          set -euo pipefail
+          case "$BASE" in *-*) UP="native-v$BASE" ;; *) UP="v$BASE" ;; esac
+          {
+            echo "Limusic $BASE, built by this fork. It also trusts the system's certificate store."
+            echo
+            echo "What changed upstream: https://github.com/SimoHypers/limusic/releases/tag/$UP"
+          } > notes.md
+          gh release create "$TAG" out/* --draft --target "$GITHUB_SHA" \
+            --title "Limusic $VERSION" --notes-file notes.md
+          gh release view "$TAG" --json assets --jq '.assets[] | "\(.name) \(.size) \(.state)"' > landed
+          cat landed
+          for f in out/*; do
+            grep -qxF "$(basename "$f") $(stat -c %s "$f") uploaded" landed \
+              || { echo "::error::$(basename "$f") did not land whole"; exit 1; }
+          done
+          gh release edit "$TAG" --draft=false --latest
